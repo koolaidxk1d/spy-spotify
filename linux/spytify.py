@@ -40,6 +40,11 @@ CHUNK = BPS // 10                             # 100 ms reads
 LAG_SECONDS = 6.0                             # how far behind the encoder runs
 SILENCE_FLOOR = 33                            # |s16| below this is silence (~-60 dBFS)
 SILENCE_FRAME = 480                           # 10 ms of frames, per scan step
+INCOMPLETE_SLACK = 10.0                       # seconds short of full length still counted whole
+LIKED_SONGS = "liked"
+SPOTIFY_PREFS = ("~/.config/spotify/prefs",
+                 "~/snap/spotify/current/.config/spotify/prefs",
+                 "~/.var/app/com.spotify.Client/config/spotify/prefs")
 MPRIS_PATH = "/org/mpris/MediaPlayer2"
 PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
 
@@ -151,6 +156,17 @@ class Mpris:
                  PLAYER_IFACE, "Volume", "d", f"{value:.3f}"],
                 capture_output=True, text=True, timeout=4)
             return out.returncode == 0
+        except (subprocess.SubprocessError, OSError):
+            return False
+
+    def call(self, method, *args):
+        """Invoke a Player method; args are (signature, value) pairs."""
+        cmd = ["busctl", "--user", "call", self.bus, MPRIS_PATH, PLAYER_IFACE, method]
+        if args:
+            cmd += ["".join(sig for sig, _ in args)] + [str(v) for _, v in args]
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=4).returncode == 0
         except (subprocess.SubprocessError, OSError):
             return False
 
@@ -589,7 +605,7 @@ class Writer:
     def duration(self):
         return self.bytes_written / BPS
 
-    def finish(self, min_duration):
+    def finish(self, min_duration, require_full=True):
         # communicate() closes stdin and drains stderr; a plain wait() can
         # deadlock once ffmpeg fills the stderr pipe.
         try:
@@ -606,6 +622,13 @@ class Writer:
             return None
         if dur < min_duration:
             log(f"  - discarded {self._label(self.path)} ({dur:.1f}s < {min_duration}s)")
+            self._discard()
+            return None
+        # A track cut short - stopped, skipped, or stalled - would sit in the
+        # library looking complete and block a proper recording later.
+        if require_full and self.track.length and dur < self.track.length - INCOMPLETE_SLACK:
+            log(f"  - discarded {self._label(self.path)} (incomplete: "
+                f"{dur:.0f}s of {self.track.length:.0f}s)")
             self._discard()
             return None
         final = unique_path(self.path)
@@ -742,6 +765,8 @@ class Recorder:
         self.lag_bytes = int(LAG_SECONDS * BPS)
         self.original_volume = None
         self.cable = VirtualCable(not args.speakers)
+        self.stall_pos = None       # (position, since) while playback looks frozen
+        self.stall_warned = False
 
     def ensure_volume(self):
         """Spotify's volume slider scales its output, so a slider at 40%
@@ -789,7 +814,9 @@ class Recorder:
         path = build_path(self.a.output, self.a.template, track,
                           self.a.format, self.a.ascii)
         if self.a.skip_existing and os.path.exists(path):
-            log(f"~ skipping (already have) {os.path.relpath(path)}")
+            log(f"~ skipping (already have) {os.path.relpath(path, self.a.output)}")
+            if self.a.play:
+                self.mpris.call("Next")         # don't sit through it in real time
             return None
         self.ensure_volume()
         art = None if self.a.no_art else fetch_art(track.arturl, self.art_cache)
@@ -802,7 +829,7 @@ class Recorder:
     def close_writer(self):
         if not self.writer:
             return
-        saved = self.writer.finish(self.a.min_duration)
+        saved = self.writer.finish(self.a.min_duration, not self.a.keep_partial)
         self.writer = None
         if not saved:
             return
@@ -850,17 +877,93 @@ class Recorder:
 
     # -- run -----------------------------------------------------------------
 
-    def run(self):
-        if not self.mpris.alive():
+    def launch(self):
+        """Start Spotify if it isn't running and wait for it to appear on D-Bus."""
+        if self.mpris.alive():
+            return True
+        if not self.a.launch:
             log(f"! no MPRIS player named {self.a.player} - is Spotify running?")
+            return False
+        exe = shutil.which("spotify")
+        if exe is None:
+            log("! Spotify is not running and no 'spotify' command was found")
+            return False
+        log("starting Spotify...")
+        subprocess.Popen([exe], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.monotonic() + 60
+        while self.running and time.monotonic() < deadline:
+            if self.mpris.alive():
+                time.sleep(3)           # let it restore its session before we drive it
+                return True
+            time.sleep(0.5)
+        log("! Spotify did not appear on D-Bus within 60s")
+        return False
+
+    @staticmethod
+    def liked_songs_uri():
+        """Spotify ignores the generic spotify:collection:tracks over D-Bus; the
+        account-specific spotify:user:<name>:collection starts playback."""
+        for path in SPOTIFY_PREFS:
+            try:
+                with open(os.path.expanduser(path), encoding="utf-8") as f:
+                    m = re.search(r'^autologin\.canonical_username="([^"]+)"',
+                                  f.read(), re.M)
+            except OSError:
+                continue
+            if m:
+                return f"spotify:user:{m.group(1)}:collection"
+        return None
+
+    def autoplay(self):
+        """Start the requested playlist unless Spotify is already playing."""
+        if not self.a.play or self.mpris.status() == "Playing":
+            return
+        uri = self.a.play
+        if uri == LIKED_SONGS:
+            uri = self.liked_songs_uri()
+            if uri is None:
+                log("! could not find your Spotify username to start Liked Songs - "
+                    "press play in the Spotify window")
+                return
+        log(f"starting {'Liked Songs' if self.a.play == LIKED_SONGS else uri}")
+        self.mpris.call("OpenUri", ("s", uri))
+        deadline = time.monotonic() + 15
+        while self.running and time.monotonic() < deadline:
+            time.sleep(1)
+            if self.mpris.status() == "Playing":
+                return
+            self.mpris.call("Play")
+        log("! Spotify did not start playing on its own - press play once in the "
+            "Spotify window; recording begins as soon as it does")
+
+    def watch_stall(self):
+        """Warn when Spotify claims to play but its position stops moving -
+        it occasionally freezes at the end of an advert."""
+        if self.mpris.status() != "Playing":
+            self.stall_pos = None
+            return
+        pos, now = self.mpris.position(), time.monotonic()
+        if self.stall_pos is None or abs(pos - self.stall_pos[0]) > 0.5:
+            self.stall_pos = (pos, now)
+            self.stall_warned = False
+        elif now - self.stall_pos[1] > 20 and not self.stall_warned:
+            self.stall_warned = True
+            log("! Spotify looks stuck (position frozen for 20s) - click play/pause "
+                "or the advert in the Spotify window to get it moving")
+
+    def run(self):
+        if not self.launch():
             return 1
         self.cable.start()
         log(f"watching {self.a.player}; writing {self.a.format} to {self.a.output}")
+        self.autoplay()
         if self.a.start_at:
             log(f"waiting for a track titled like '{self.a.start_at}' before recording")
 
         last_poll = 0.0
         last_capture_try = 0.0
+        last_stall_check = 0.0
 
         while self.running:
             now = time.monotonic()
@@ -893,6 +996,9 @@ class Recorder:
             if now - last_poll >= self.a.poll:
                 last_poll = now
                 self.poll_track()
+            if now - last_stall_check >= 5:
+                last_stall_check = now
+                self.watch_stall()
 
             self.flush()
 
@@ -925,6 +1031,10 @@ class Recorder:
 
         position = self.mpris.position()
         first_seen = self.current_id is None
+        # Spotify paused at startup: leave the track unclaimed so it is judged
+        # again (recorded, or reported as joined late) once playback starts.
+        if first_seen and self.mpris.status() != "Playing":
+            return
         self.current_id = track.trackid
 
         # Wait for the track the user named before recording anything, so a run
@@ -953,8 +1063,6 @@ class Recorder:
             self.boundary(None, position)
             return
 
-        if first_seen and self.mpris.status() != "Playing":
-            return
         self.boundary(track, position)
 
 
@@ -1053,6 +1161,13 @@ def main():
                    help="path template; fields: artist albumartist album title tracknum disc")
     p.add_argument("--player", default="org.mpris.MediaPlayer2.spotify",
                    help="MPRIS bus name to watch")
+    p.add_argument("--no-launch", dest="launch", action="store_false",
+                   help="don't start Spotify if it isn't already running")
+    p.add_argument("--play", metavar="URI", default=LIKED_SONGS,
+                   help="playlist/album URI (spotify:playlist:...) to start when "
+                        "Spotify isn't already playing (default: your Liked Songs)")
+    p.add_argument("--no-play", dest="play", action="store_const", const=None,
+                   help="never start playback; just record whatever you play")
     p.add_argument("--app", default="spotify",
                    help="substring matching the PipeWire stream to capture")
     p.add_argument("--poll", type=float, default=0.25,

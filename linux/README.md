@@ -5,13 +5,16 @@ track changes, skipping adverts, and embedding cover art. The Linux
 counterpart to Spytify (EspionSpotify), which is Windows-only.
 
 ```bash
-./spytify.py                 # record to ~/Music/Spytify as 320k mp3
+./spytify.py                 # launch Spotify, play Liked Songs, record to ~/Music/Spytify
 ./spytify.py -n 40           # stop after 40 tracks
 ./spytify.py -f flac         # lossless
 ```
 
-Start it, then play Spotify normally — the tool never controls playback, it
-only listens. Ctrl-C finishes the track in progress and cleans up.
+One command does everything: it starts Spotify if it isn't running, routes it
+onto a silent virtual cable, pins its volume, starts your Liked Songs, skips
+songs you already have, and records the rest. If Spotify is already playing,
+it leaves it alone and records whatever plays. Ctrl-C stops; a song cut off
+part-way is discarded rather than saved incomplete.
 
 ## Why Spytify itself cannot be ported
 
@@ -178,6 +181,9 @@ deliberate, not a fault.
 | `--no-enrich` | skip the MusicBrainz year/genre lookup |
 | `--contact` | contact address for the MusicBrainz User-Agent (optional) |
 | `--ascii` | strip accents from filenames |
+| `--play URI` | what to start if Spotify isn't playing (default: Liked Songs), e.g. `spotify:playlist:...` |
+| `--no-play` | never start or skip playback; just record what you play |
+| `--no-launch` | don't start Spotify if it isn't running |
 | `--player`, `--app` | override the MPRIS bus name / PipeWire stream match |
 
 Default layout is `Album Artist/Album/NN - Title.ext`.
@@ -270,11 +276,25 @@ It looks up only the files missing a year or genre and rewrites the tags with
 comparing the decoded stream's MD5) and artwork is preserved. Safe to re-run;
 each pass retries whatever the last one could not resolve.
 
+## Starting playback
+
+Spotify ignores the generic Liked Songs URI (`spotify:collection:tracks`) and
+plain `Play` right after launch. `OpenUri` with the account-specific
+`spotify:user:<name>:collection` does start it; the name is read from
+`autologin.canonical_username` in Spotify's `prefs` file. If that fails the
+tool says so, and pressing play once in Spotify is enough.
+
+Songs already on disk are skipped with `Next` instead of being played through
+in real time (only when the tool is driving playback, i.e. not `--no-play`).
+
 ## Adverts
 
 Free accounts get adverts between tracks. They are identified by their
 `/com/spotify/ad/...` MPRIS trackid and skipped by default. In a 40-track run,
-35 adverts were skipped correctly.
+35 adverts were skipped correctly. Adverts can't be skipped on a free
+account, only left unrecorded. Spotify occasionally freezes at the end of one;
+the tool warns after 20 s without progress, and clicking play/pause in Spotify
+gets it moving.
 
 ## What about the Spotify Web API?
 
